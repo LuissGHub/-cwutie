@@ -1406,10 +1406,10 @@ async def price_command(
 # Commands - Channel Access
 # ------------------------------------------------------------
 
-@bot.tree.command(name="adduser", description="Add a user to the channel you're in (gives them view + send access)")
+@bot.tree.command(name="add", description="Add a user to this ticket (gives view + send access)")
 @app_commands.checks.has_permissions(manage_channels=True)
-@app_commands.describe(user="User to add to this channel")
-async def adduser(interaction: discord.Interaction, user: discord.Member):
+@app_commands.describe(user="User to add to the ticket")
+async def add_command(interaction: discord.Interaction, user: discord.Member):
     guild_only(interaction)
     channel = interaction.channel
 
@@ -1419,13 +1419,13 @@ async def adduser(interaction: discord.Interaction, user: discord.Member):
         await interaction.response.send_message("I don't have permission to edit this channel's permissions.", ephemeral=True)
         return
 
-    await interaction.response.send_message(f"{CHECK} Added {user.mention} to {channel.mention}.", ephemeral=True)
+    await interaction.response.send_message(f"{CHECK} Added {user.mention} to {channel.mention}.", allowed_mentions=discord.AllowedMentions.none())
 
 
-@bot.tree.command(name="removeuser", description="Remove a user from the channel you're in")
+@bot.tree.command(name="remove", description="Remove a user from this ticket")
 @app_commands.checks.has_permissions(manage_channels=True)
-@app_commands.describe(user="User to remove from this channel")
-async def removeuser(interaction: discord.Interaction, user: discord.Member):
+@app_commands.describe(user="User to remove from the ticket")
+async def remove_command(interaction: discord.Interaction, user: discord.Member):
     guild_only(interaction)
     channel = interaction.channel
 
@@ -1435,7 +1435,7 @@ async def removeuser(interaction: discord.Interaction, user: discord.Member):
         await interaction.response.send_message("I don't have permission to edit this channel's permissions.", ephemeral=True)
         return
 
-    await interaction.response.send_message(f"{CHECK} Removed {user.mention} from {channel.mention}.", ephemeral=True)
+    await interaction.response.send_message(f"{CHECK} Removed {user.mention} from {channel.mention}.", allowed_mentions=discord.AllowedMentions.none())
 
 
 # ------------------------------------------------------------
