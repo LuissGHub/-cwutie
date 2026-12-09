@@ -53,7 +53,7 @@ THEMES = {
 SETTINGS_COLUMNS = [
     "vouch_channel_id", "waitlist_role_id",
     "ticket_category_id", "ticket_name_prefix", "ticket_ignore_user_ids",
-    "price_thumb_blob", "price_thumb_name", "price_image_blob", "price_image_name",
+    "price_thumb_blob", "price_thumb_name", "price_image_blob", "price_image_name", "price_thumb_url", "price_image_url",
     "logo_banner_url", "logo_banner_blob", "logo_banner_name",
     "logo_banner2_url", "logo_banner2_blob", "logo_banner2_name",
     "quickleave_enabled", "quickleave_minutes", "quickleave_log_channel_id",
@@ -764,7 +764,7 @@ PAYMENT_PP_TEXT = (
 
 
 def apply_price_images(embed: discord.Embed, guild_id: int | None) -> list[discord.File]:
-    # adds the saved /price_setup images (small top-right + bottom) to an embed and returns the files to send with it
+    # adds the saved /pricing embed images (small top-right + bottom) to an embed and returns the files to send with it
     files: list[discord.File] = []
     pset = get_settings(guild_id) if guild_id else None
     if not pset:
@@ -783,7 +783,7 @@ def apply_price_images(embed: discord.Embed, guild_id: int | None) -> list[disco
 PRICE_HEADER = "***ʚ . ୨ price ˚ɞ ** <a:sparkly:1563578849994874992>*"
 PRICE_BOW = "<:001DNSggcwutiebow:1575044731073724480>"
 
-# everything on the /price embed + payment buttons that /price_embed_edit can change
+# everything on the /price embed + payment buttons that /pricing embed can change
 # (an empty saved value means "use this default")
 PRICE_TEXT_DEFAULTS = {
     "price_header": PRICE_HEADER,
@@ -860,24 +860,54 @@ class PriceEmbedModal(discord.ui.Modal, title="Edit the /price embed"):
     header = discord.ui.TextInput(label="Top text (empty = default)", style=discord.TextStyle.paragraph, required=False, max_length=1000)
     line_format = discord.ui.TextInput(label="Each price line: {name} {robux} {usd}", style=discord.TextStyle.paragraph, required=False, max_length=300)
     footer = discord.ui.TextInput(label="Bottom text (empty = default)", style=discord.TextStyle.paragraph, required=False, max_length=2000)
-    color = discord.ui.TextInput(label="Color - theme name or hex", required=False, max_length=20, placeholder="pink / blue / mint / lavender / white / peach / #f7cfe3")
+    top_right = discord.ui.TextInput(label="Small top-right image URL", required=False, max_length=1000)
+    bottom = discord.ui.TextInput(label="Bottom image URL", required=False, max_length=1000)
 
     def __init__(self, settings):
         super().__init__()
+        self.settings = settings
         self.header.default = price_text(settings, "price_header")
         self.line_format.default = price_text(settings, "price_line_format")
         self.footer.default = price_text(settings, "price_footer_text")
-        self.color.default = price_text(settings, "price_color")
+        for field, key in ((self.top_right, "thumb"), (self.bottom, "image")):
+            url = settings[f"price_{key}_url"] if settings else None
+            has_image = bool(settings and settings[f"price_{key}_blob"])
+            if url:
+                field.default = url
+                field.placeholder = "clear this box to remove the image"
+            elif has_image:
+                field.placeholder = "an image is set - leave empty to keep it, type none to remove"
+            else:
+                field.placeholder = "paste an image / gif link (optional)"
 
     async def on_submit(self, interaction: discord.Interaction):
         guild = guild_only(interaction)
-        upsert_settings(
-            guild.id,
+        await interaction.response.defer(ephemeral=True)
+
+        updates = dict(
             price_header=str(self.header).strip(),
             price_line_format=str(self.line_format).strip(),
             price_footer_text=str(self.footer).strip(),
-            price_color=str(self.color).strip(),
         )
+        warnings = []
+        old = self.settings
+        for field, key, name in ((self.top_right, "thumb", "top-right"), (self.bottom, "image", "bottom")):
+            url = str(field).strip()
+            old_url = (old[f"price_{key}_url"] if old else None) or ""
+            old_blob = old[f"price_{key}_blob"] if old else None
+            remove = url.lower() == "none" or (not url and old_url)
+            if remove:
+                updates.update({f"price_{key}_url": "", f"price_{key}_blob": b"", f"price_{key}_name": ""})
+            elif not url or (url == old_url and old_blob):
+                continue  # nothing new - keep the saved image
+            else:
+                got = await fetch_image_data(url)
+                if got:
+                    updates.update({f"price_{key}_url": url, f"price_{key}_blob": got[0], f"price_{key}_name": got[1]})
+                else:
+                    warnings.append(f"Couldn't download the {name} image - the link may be expired, private, or over 8 MB. Kept the old one.")
+        upsert_settings(guild.id, **updates)
+
         settings = get_settings(guild.id)
         sample = [
             price_line(settings, "locket", 600, 5),
@@ -886,10 +916,13 @@ class PriceEmbedModal(discord.ui.Modal, title="Edit the /price embed"):
         ]
         embed = discord.Embed(description=build_price_description(settings, sample)[:4096], color=get_theme_color(price_text(settings, "price_color")))
         files = apply_price_images(embed, guild.id)
+        header = f"{CHECK} /price embed saved! Preview (sample prices):"
+        if warnings:
+            header += "\n" + "\n".join(warnings)
         kwargs = {"embed": embed, "view": PaymentView(settings), "ephemeral": True}
         if files:
             kwargs["files"] = files
-        await interaction.response.send_message(f"{CHECK} /price embed saved! Preview (sample prices):", **kwargs)
+        await interaction.followup.send(header, **kwargs)
 
 
 class PaymentTextModal(discord.ui.Modal):
@@ -1989,7 +2022,7 @@ async def logoshowcase_command(interaction: discord.Interaction, image: discord.
 
 ROBUX_EMOJI = "<:001DNSggcwutierbx:1574519900100366427>"
 
-# starting prices - copied into the database the first time a server uses /price, then edited with /price_edit
+# starting prices - copied into the database the first time a server uses /price, then edited with /pricing edit
 # category -> [(key, label, usd, robux)]
 DEFAULT_PRICES = {
     "item": [
@@ -2130,40 +2163,19 @@ async def fastpass_autocomplete(interaction: discord.Interaction, current: str):
 
 
 async def entry_autocomplete(interaction: discord.Interaction, current: str):
-    # used by /price_edit and /price_remove - lists whatever is in the category picked first
+    # used by /pricing edit and /pricing remove - lists whatever is in the category picked first
     return await _price_choices(interaction, getattr(interaction.namespace, "category", None), current)
 
 
-@bot.tree.command(name="price_setup", description="Set the small top-right image and bottom image shown on /price")
-@app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(top_right="Small image / gif URL for the top right corner ('none' to remove)", bottom="Image / gif URL for the bottom ('none' to remove)")
-async def price_setup(interaction: discord.Interaction, top_right: str | None = None, bottom: str | None = None):
-    guild = guild_only(interaction)
-    if top_right is None and bottom is None:
-        await interaction.response.send_message("Give me at least one image URL (or 'none' to remove one).", ephemeral=True)
-        return
-
-    await interaction.response.defer(ephemeral=True)
-    updates = {}
-    for key, url in (("thumb", top_right), ("image", bottom)):
-        if url is None:
-            continue
-        url = url.strip()
-        if url.lower() == "none":
-            updates[f"price_{key}_blob"] = b""
-            updates[f"price_{key}_name"] = ""
-            continue
-        got = await fetch_image_data(url)
-        if not got:
-            await interaction.followup.send("Couldn't download that image - the link may be expired, private, or over 8 MB. Re-upload it and paste a fresh link. (Nothing was changed.)", ephemeral=True)
-            return
-        updates[f"price_{key}_blob"] = got[0]
-        updates[f"price_{key}_name"] = got[1]
-    upsert_settings(guild.id, **updates)
-    await interaction.followup.send(f"{CHECK} Price images saved! Run `/price` to see them.", ephemeral=True)
+pricing_group = app_commands.Group(
+    name="pricing",
+    description="Edit the prices and the look of /price",
+    default_permissions=discord.Permissions(manage_guild=True),
+    guild_only=True,
+)
 
 
-@bot.tree.command(name="price_list", description="See every price /price uses")
+@pricing_group.command(name="list", description="See every price /price uses")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def price_list(interaction: discord.Interaction):
     guild = guild_only(interaction)
@@ -2172,11 +2184,11 @@ async def price_list(interaction: discord.Interaction):
         rows = get_price_rows(guild.id, category)
         value = "\n".join(f"{r['label']} - ${fmt_usd(r['usd'])} / {r['robux']:,}r" for r in rows) or "*(none)*"
         embed.add_field(name=title, value=value[:1024], inline=False)
-    embed.set_footer(text="Change one with /price_edit, add one with /price_add")
+    embed.set_footer(text="Change one with /pricing edit, add one with /pricing add")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="price_edit", description="Change the price (or name) of an item, upload, fastpass, or add-on")
+@pricing_group.command(name="edit", description="Change the price (or name) of an item, upload, fastpass, or add-on")
 @app_commands.checks.has_permissions(manage_guild=True)
 @app_commands.describe(
     category="What kind of thing you're editing (pick this first)",
@@ -2217,7 +2229,7 @@ async def price_edit(
     )
 
 
-@bot.tree.command(name="price_add", description="Add a new item, upload option, or fastpass to /price")
+@pricing_group.command(name="add", description="Add a new item, upload option, or fastpass to /price")
 @app_commands.checks.has_permissions(manage_guild=True)
 @app_commands.describe(category="What kind of thing it is", name="Name shown on the price embed (e.g. charm bracelet)", usd="$ price", robux="Robux price")
 @app_commands.choices(category=ADDABLE_CATEGORY_CHOICES)
@@ -2236,7 +2248,7 @@ async def price_add(
 
     rows = get_price_rows(guild.id, category)
     if any(r["label"].lower() == label.lower() for r in rows):
-        await interaction.response.send_message(f"**{label}** already exists - use `/price_edit` to change it.", ephemeral=True)
+        await interaction.response.send_message(f"**{label}** already exists - use `/pricing edit` to change it.", ephemeral=True)
         return
     if len(rows) >= 25:
         await interaction.response.send_message("That list is full (Discord shows 25 options max). Remove one first.", ephemeral=True)
@@ -2255,7 +2267,7 @@ async def price_add(
     await interaction.response.send_message(f"{CHECK} Added **{label}** to {PRICE_CATEGORY_NAMES[category]} - ${fmt_usd(usd)} / {robux:,}r", ephemeral=True)
 
 
-@bot.tree.command(name="price_remove", description="Remove an item, upload option, or fastpass from /price")
+@pricing_group.command(name="remove", description="Remove an item, upload option, or fastpass from /price")
 @app_commands.checks.has_permissions(manage_guild=True)
 @app_commands.describe(category="What kind of thing it is (pick this first)", name="Which one to remove")
 @app_commands.choices(category=ADDABLE_CATEGORY_CHOICES)
@@ -2292,12 +2304,12 @@ class PriceResetView(discord.ui.View):
         await interaction.response.edit_message(content="Cancelled - nothing changed.", view=None)
 
 
-@bot.tree.command(name="price_reset", description="Put every price back to the original defaults")
+@pricing_group.command(name="reset", description="Put every price back to the original defaults")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def price_reset(interaction: discord.Interaction):
     guild_only(interaction)
     await interaction.response.send_message(
-        "This undoes every `/price_edit`, `/price_add` and `/price_remove`. Are you sure?",
+        "This undoes every `/pricing edit`, `/pricing add` and `/pricing remove`. Are you sure?",
         view=PriceResetView(interaction.user.id),
         ephemeral=True,
     )
@@ -2405,7 +2417,7 @@ async def price_command(
 
     description = build_price_description(pset, lines)
     if len(description) > 4096:
-        await interaction.response.send_message("That price embed is over Discord's 4096 character limit - shorten the top/bottom text with `/price_embed_edit`.", ephemeral=True)
+        await interaction.response.send_message("That price embed is over Discord's 4096 character limit - shorten the top/bottom text with `/pricing embed`.", ephemeral=True)
         return
 
     embed = discord.Embed(description=description, color=get_theme_color(price_text(pset, "price_color")))
@@ -2417,17 +2429,23 @@ async def price_command(
         await interaction.response.send_message(embed=embed, view=PaymentView(pset))
 
 
-@bot.tree.command(name="price_embed_edit", description="Edit the /price embed text, color, or a payment button's text/label/emoji")
+@pricing_group.command(name="embed", description="Edit the /price embed (text, images, color) or a payment button")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(part="Which part to edit")
+@app_commands.describe(part="Which part to edit", color="Embed color - theme name or hex (optional, 'default' to reset)")
 @app_commands.choices(part=[
-    app_commands.Choice(name="price embed (top text, price lines, bottom text, color)", value="main"),
+    app_commands.Choice(name="price embed (text, price lines, images)", value="main"),
     app_commands.Choice(name="robux button", value="rbx"),
     app_commands.Choice(name="cash app button", value="ca"),
     app_commands.Choice(name="paypal button", value="pp"),
 ])
-async def price_embed_edit(interaction: discord.Interaction, part: str):
+async def price_embed_edit(interaction: discord.Interaction, part: str, color: str | None = None):
+    guild = guild_only(interaction)
+    if color is not None:
+        upsert_settings(guild.id, price_color="" if color.strip().lower() in ("default", "none") else color.strip())
     await open_price_embed_editor(interaction, part)
+
+
+bot.tree.add_command(pricing_group)
 
 
 # ------------------------------------------------------------
