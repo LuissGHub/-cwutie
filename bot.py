@@ -57,6 +57,10 @@ SETTINGS_COLUMNS = [
     "logo_banner_url", "logo_banner_blob", "logo_banner_name",
     "logo_banner2_url", "logo_banner2_blob", "logo_banner2_name",
     "quickleave_enabled", "quickleave_minutes", "quickleave_log_channel_id",
+    "price_header", "price_line_format", "price_footer_text", "price_color",
+    "pay_rbx_text", "pay_rbx_label", "pay_rbx_emoji",
+    "pay_ca_text", "pay_ca_label", "pay_ca_emoji",
+    "pay_pp_text", "pay_pp_label", "pay_pp_emoji",
 ]
 
 # ------------------------------------------------------------
@@ -193,6 +197,8 @@ def parse_user_list(guild: discord.Guild, raw: str) -> tuple[list[discord.Member
             found.append(member)
     return found, invalid
 
+
+CUSTOM_EMOJI_RE = re.compile(r'^<a?:\w+:\d+>$')
 
 PLAIN_IMAGE_MAX_BYTES = 8 * 1024 * 1024
 
@@ -578,16 +584,59 @@ def apply_price_images(embed: discord.Embed, guild_id: int | None) -> list[disco
     return files
 
 
+PRICE_HEADER = "***ʚ . ୨ price ˚ɞ ** <a:sparkly:1563578849994874992>*"
+PRICE_BOW = "<:001DNSggcwutiebow:1575044731073724480>"
+
+# everything on the /price embed + payment buttons that /price_embed_edit can change
+# (an empty saved value means "use this default")
+PRICE_TEXT_DEFAULTS = {
+    "price_header": PRICE_HEADER,
+    "price_line_format": "***{name}***\n{robux}r " + PRICE_BOW + " ${usd}",
+    "price_footer_text": PAYMENT_PROMPT_TEXT,
+    "price_color": "pink",
+    "pay_rbx_text": PAYMENT_RBX_TEXT,
+    "pay_rbx_label": "r♡bux",
+    "pay_rbx_emoji": "<:001DNSggcwutierbx:1574519900100366427>",
+    "pay_ca_text": PAYMENT_CA_TEXT,
+    "pay_ca_label": "cαsh αpp",
+    "pay_ca_emoji": "<:emoji_114:1575040759248195584>",
+    "pay_pp_text": PAYMENT_PP_TEXT,
+    "pay_pp_label": "pαypαℓ",
+    "pay_pp_emoji": "<:001DNSggcwutiepp:1574519932505423953>",
+}
+
+PAYMENT_METHODS = ("rbx", "ca", "pp")
+
+
+def price_text(settings, key: str) -> str:
+    value = settings[key] if settings else None
+    return value if value else PRICE_TEXT_DEFAULTS[key]
+
+
+def safe_button_emoji(value: str | None):
+    if not value:
+        return None
+    value = value.strip()
+    if CUSTOM_EMOJI_RE.match(value):
+        return discord.PartialEmoji.from_str(value)
+    return value if len(value) <= 8 else None
+
+
 class PaymentButton(discord.ui.Button):
-    def __init__(self, emoji: str, label: str, custom_id: str, text: str):
-        super().__init__(emoji=emoji, label=label, style=discord.ButtonStyle.secondary, custom_id=custom_id)
-        self.text = text
+    def __init__(self, method: str, settings=None):
+        label = price_text(settings, f"pay_{method}_label")[:80]
+        emoji = safe_button_emoji(price_text(settings, f"pay_{method}_emoji"))
+        super().__init__(emoji=emoji, label=label, style=discord.ButtonStyle.secondary, custom_id=f"pay_{method}")
+        self.method = method
 
     async def callback(self, interaction: discord.Interaction):
         # ack silently, then post as a normal channel message so there's no "Tap to see command" reply header
         await interaction.response.defer()
+        settings = get_settings(interaction.guild_id) if interaction.guild_id else None
+        text = price_text(settings, f"pay_{self.method}_text")
+        color = price_text(settings, "price_color")
         for target in ("channel", "followup"):
-            embed = build_embed(description=self.text, theme="pink")
+            embed = build_embed(description=text, theme=color)
             files = apply_price_images(embed, interaction.guild_id)  # fresh files each try
             kwargs = {"embed": embed}
             if files:
@@ -603,12 +652,88 @@ class PaymentButton(discord.ui.Button):
 
 
 class PaymentView(discord.ui.View):
-    # persistent (timeout=None + fixed custom_ids), so the buttons keep working after a bot restart
-    def __init__(self):
+    # persistent (timeout=None + fixed custom_ids), so the buttons keep working after a bot restart;
+    # the text each button posts is read fresh when it's clicked, so edits apply to old /price messages too
+    def __init__(self, settings=None):
         super().__init__(timeout=None)
-        self.add_item(PaymentButton("<:001DNSggcwutierbx:1574519900100366427>", "r♡bux", "pay_rbx", PAYMENT_RBX_TEXT))
-        self.add_item(PaymentButton("<:emoji_114:1575040759248195584>", "cαsh αpp", "pay_ca", PAYMENT_CA_TEXT))
-        self.add_item(PaymentButton("<:001DNSggcwutiepp:1574519932505423953>", "pαypαℓ", "pay_pp", PAYMENT_PP_TEXT))
+        for method in PAYMENT_METHODS:
+            self.add_item(PaymentButton(method, settings))
+
+
+class PriceEmbedModal(discord.ui.Modal, title="Edit the /price embed"):
+    header = discord.ui.TextInput(label="Top text (empty = default)", style=discord.TextStyle.paragraph, required=False, max_length=1000)
+    line_format = discord.ui.TextInput(label="Each price line: {name} {robux} {usd}", style=discord.TextStyle.paragraph, required=False, max_length=300)
+    footer = discord.ui.TextInput(label="Bottom text (empty = default)", style=discord.TextStyle.paragraph, required=False, max_length=2000)
+    color = discord.ui.TextInput(label="Color - theme name or hex", required=False, max_length=20, placeholder="pink / blue / mint / lavender / white / peach / #f7cfe3")
+
+    def __init__(self, settings):
+        super().__init__()
+        self.header.default = price_text(settings, "price_header")
+        self.line_format.default = price_text(settings, "price_line_format")
+        self.footer.default = price_text(settings, "price_footer_text")
+        self.color.default = price_text(settings, "price_color")
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = guild_only(interaction)
+        upsert_settings(
+            guild.id,
+            price_header=str(self.header).strip(),
+            price_line_format=str(self.line_format).strip(),
+            price_footer_text=str(self.footer).strip(),
+            price_color=str(self.color).strip(),
+        )
+        settings = get_settings(guild.id)
+        sample = [
+            price_line(settings, "locket", 600, 5),
+            price_line(settings, "regular upload", 1500, 14),
+            price_line(settings, "total", 2100, 19),
+        ]
+        embed = discord.Embed(description=build_price_description(settings, sample)[:4096], color=get_theme_color(price_text(settings, "price_color")))
+        files = apply_price_images(embed, guild.id)
+        kwargs = {"embed": embed, "view": PaymentView(settings), "ephemeral": True}
+        if files:
+            kwargs["files"] = files
+        await interaction.response.send_message(f"{CHECK} /price embed saved! Preview (sample prices):", **kwargs)
+
+
+class PaymentTextModal(discord.ui.Modal):
+    button_label = discord.ui.TextInput(label="Button text (empty = default)", required=False, max_length=80)
+    button_emoji = discord.ui.TextInput(label="Button emoji (empty = default)", required=False, max_length=100, placeholder="paste one emoji, e.g. <:name:123456789> or 💖")
+    text = discord.ui.TextInput(label="Message the button posts (empty = default)", style=discord.TextStyle.paragraph, required=False, max_length=4000)
+
+    def __init__(self, method: str, settings):
+        names = {"rbx": "robux", "ca": "cash app", "pp": "paypal"}
+        super().__init__(title=f"Edit the {names[method]} button")
+        self.method = method
+        self.button_label.default = price_text(settings, f"pay_{method}_label")
+        self.button_emoji.default = price_text(settings, f"pay_{method}_emoji")
+        self.text.default = price_text(settings, f"pay_{method}_text")
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = guild_only(interaction)
+        emoji_val = str(self.button_emoji).strip()
+        if emoji_val and safe_button_emoji(emoji_val) is None:
+            await interaction.response.send_message("That button emoji doesn't look like a single emoji. Paste just one (custom like `<:name:123>` or a normal one like 💖). Nothing was saved.", ephemeral=True)
+            return
+
+        m = self.method
+        upsert_settings(guild.id, **{
+            f"pay_{m}_label": str(self.button_label).strip(),
+            f"pay_{m}_emoji": emoji_val,
+            f"pay_{m}_text": str(self.text).strip(),
+        })
+        settings = get_settings(guild.id)
+        embed = build_embed(description=price_text(settings, f"pay_{m}_text"), theme=price_text(settings, "price_color"))
+        files = apply_price_images(embed, guild.id)
+        kwargs = {"embed": embed, "view": PaymentView(settings), "ephemeral": True}
+        if files:
+            kwargs["files"] = files
+        try:
+            await interaction.response.send_message(f"{CHECK} Button saved! Here's what it posts (buttons below show the new look):", **kwargs)
+        except discord.HTTPException:
+            # most likely Discord rejected the emoji - undo it so /price keeps working
+            upsert_settings(guild.id, **{f"pay_{m}_emoji": ""})
+            await interaction.followup.send("Discord didn't accept that button emoji (the bot has to be in the emoji's server). I put the old emoji back; the text and label were saved.", ephemeral=True)
 
 
 # ------------------------------------------------------------
@@ -1235,8 +1360,6 @@ async def logoshowcase_command(interaction: discord.Interaction, image: discord.
 # ------------------------------------------------------------
 
 ROBUX_EMOJI = "<:001DNSggcwutierbx:1574519900100366427>"
-PRICE_BOW = "<:001DNSggcwutiebow:1575044731073724480>"
-PRICE_HEADER = "***ʚ . ୨ price ˚ɞ ** <a:sparkly:1563578849994874992>*"
 
 # starting prices - copied into the database the first time a server uses /price, then edited with /price_edit
 # category -> [(key, label, usd, robux)]
@@ -1330,8 +1453,24 @@ def fmt_usd(value) -> str:
     return f"{float(value):.2f}".rstrip("0").rstrip(".")
 
 
-def price_line(label: str, robux: int, usd) -> str:
-    return f"***{label}***\n{int(round(robux)):,}r {PRICE_BOW} ${fmt_usd(usd)}"
+def price_line(settings, label: str, robux, usd) -> str:
+    fmt = price_text(settings, "price_line_format").replace("\\n", "\n")
+    return fmt.replace("{name}", label).replace("{robux}", f"{int(round(robux)):,}").replace("{usd}", fmt_usd(usd))
+
+
+def build_price_description(settings, lines: list[str]) -> str:
+    # top text, then the price lines, then the payment prompt with the rbx / ca / pp buttons under it
+    parts = [price_text(settings, "price_header"), "\n\n".join(lines), price_text(settings, "price_footer_text")]
+    return "\n\n".join(p for p in parts if p)
+
+
+async def open_price_embed_editor(interaction: discord.Interaction, part: str):
+    guild = guild_only(interaction)
+    settings = get_settings(guild.id)
+    if part == "main":
+        await interaction.response.send_modal(PriceEmbedModal(settings))
+    else:
+        await interaction.response.send_modal(PaymentTextModal(part, settings))
 
 
 def slugify(text: str) -> str:
@@ -1624,27 +1763,43 @@ async def price_command(
         await interaction.response.send_message("Pick at least an item, an upload option, or an add-on.", ephemeral=True)
         return
 
-    lines = [price_line(r[0], r[2], r[1]) for r in rows]
+    pset = get_settings(guild.id)
+    lines = [price_line(pset, r[0], r[2], r[1]) for r in rows]
 
     total_usd = sum(r[1] for r in rows)
     total_robux = sum(r[2] for r in rows)
 
     if len(rows) > 1:
-        lines.append(price_line("total", total_robux, total_usd))
+        lines.append(price_line(pset, "total", total_robux, total_usd))
 
     if discount == "yes":
-        lines.append(price_line("after 10% discount", round(total_robux * 0.90), round(total_usd * 0.90, 2)))
+        lines.append(price_line(pset, "after 10% discount", round(total_robux * 0.90), round(total_usd * 0.90, 2)))
 
-    # prices first, then the payment prompt at the bottom with the rbx / ca / pp buttons
-    description = PRICE_HEADER + "\n\n" + "\n\n".join(lines) + "\n\n" + PAYMENT_PROMPT_TEXT
+    description = build_price_description(pset, lines)
+    if len(description) > 4096:
+        await interaction.response.send_message("That price embed is over Discord's 4096 character limit - shorten the top/bottom text with `/price_embed_edit`.", ephemeral=True)
+        return
 
-    embed = discord.Embed(description=description, color=get_theme_color("pink"))
+    embed = discord.Embed(description=description, color=get_theme_color(price_text(pset, "price_color")))
     files = apply_price_images(embed, interaction.guild_id)
 
     if files:
-        await interaction.response.send_message(embed=embed, view=PaymentView(), files=files)
+        await interaction.response.send_message(embed=embed, view=PaymentView(pset), files=files)
     else:
-        await interaction.response.send_message(embed=embed, view=PaymentView())
+        await interaction.response.send_message(embed=embed, view=PaymentView(pset))
+
+
+@bot.tree.command(name="price_embed_edit", description="Edit the /price embed text, color, or a payment button's text/label/emoji")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(part="Which part to edit")
+@app_commands.choices(part=[
+    app_commands.Choice(name="price embed (top text, price lines, bottom text, color)", value="main"),
+    app_commands.Choice(name="robux button", value="rbx"),
+    app_commands.Choice(name="cash app button", value="ca"),
+    app_commands.Choice(name="paypal button", value="pp"),
+])
+async def price_embed_edit(interaction: discord.Interaction, part: str):
+    await open_price_embed_editor(interaction, part)
 
 
 # ------------------------------------------------------------
