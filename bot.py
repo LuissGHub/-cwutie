@@ -81,6 +81,14 @@ def db_one(sql, params=()):
         conn.close()
 
 
+def db_all(sql, params=()):
+    conn = get_db()
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
 def db_run(sql, params=()):
     conn = get_db()
     try:
@@ -102,6 +110,20 @@ def init_db() -> None:
             cur.execute(f"ALTER TABLE settings ADD COLUMN {col} TEXT")
         except sqlite3.OperationalError:
             pass
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS autoresponders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            trigger TEXT NOT NULL,
+            message TEXT NOT NULL,
+            ping_roles TEXT,
+            match_type TEXT DEFAULT 'exact',
+            UNIQUE(guild_id, trigger)
+        )
+        """
+    )
 
     # used by /remind (DM template)
     cur.execute(
@@ -896,6 +918,35 @@ async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
 
+    try:
+        await run_autoresponders(message)
+    except Exception as e:
+        print(f"Autoresponder failed on message {message.id}: {e!r}")
+
+    await handle_vouch_waitlist_removal(message)
+
+
+def check_trigger(content_lower: str, trigger: str, match_type: str) -> bool:
+    if match_type == "anywhere":
+        return trigger in content_lower
+    return content_lower == f".{trigger}"
+
+
+async def run_autoresponders(message: discord.Message) -> None:
+    content_lower = message.content.strip().lower()
+    if not content_lower:
+        return
+    for ar in db_all("SELECT trigger, message, ping_roles, match_type FROM autoresponders WHERE guild_id = ?", (message.guild.id,)):
+        if check_trigger(content_lower, ar["trigger"], ar["match_type"] or "exact"):
+            ping_text = ""
+            if ar["ping_roles"]:
+                role_ids = [r for r in ar["ping_roles"].split(",") if r]
+                ping_text = " ".join(f"<@&{rid}>" for rid in role_ids) + " "
+            await message.channel.send(ping_text + ar["message"].replace("\\n", "\n"))
+            break
+
+
+async def handle_vouch_waitlist_removal(message: discord.Message) -> None:
     # Vouch -> remove waitlist role + their ticket from the waitlist
     settings = get_settings(message.guild.id)
     if not settings or not settings["vouch_channel_id"] or message.channel.id != int(settings["vouch_channel_id"]):
@@ -1099,6 +1150,91 @@ async def vouch_setup(interaction: discord.Interaction, channel: discord.TextCha
         f"{CHECK} Vouch auto-removal set up!\nWhen someone posts in {channel.mention}, I'll remove {role.mention} from them and take their ticket channel off the waitlist chart (exactly, if their ticket was linked to them; otherwise matched by which waitlisted channel they can see).",
         ephemeral=True,
     )
+
+
+# ------------------------------------------------------------
+# Commands - Autoresponder
+# ------------------------------------------------------------
+
+@bot.tree.command(name="autoresponder_add", description="Create an autoresponder trigger")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(trigger="Trigger word (with 'exact' match people type .trigger)", message="Response message (\\n for a new line)", match_type="Match type: exact or anywhere")
+@app_commands.choices(match_type=[app_commands.Choice(name="exact", value="exact"), app_commands.Choice(name="anywhere", value="anywhere")])
+async def autoresponder_add(interaction: discord.Interaction, trigger: str, message: str, match_type: str = "exact"):
+    guild = guild_only(interaction)
+    trigger = trigger.lower().strip().lstrip(".")
+    if not trigger:
+        await interaction.response.send_message("Give me a trigger word.", ephemeral=True)
+        return
+    conn = get_db()
+    cur = conn.cursor()
+
+    try:
+        cur.execute("INSERT INTO autoresponders (guild_id, trigger, message, match_type) VALUES (?, ?, ?, ?)", (guild.id, trigger, message, match_type))
+        conn.commit()
+        await interaction.response.send_message(f"{CHECK} Autoresponder `{trigger}` created! (match: {match_type})", ephemeral=True)
+    except sqlite3.IntegrityError:
+        await interaction.response.send_message(f"Trigger `{trigger}` already exists.", ephemeral=True)
+    finally:
+        conn.close()
+
+
+@bot.tree.command(name="autoresponder_edit", description="Edit an autoresponder trigger")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(trigger="Trigger to edit", message="New message", match_type="New match type")
+@app_commands.choices(match_type=[app_commands.Choice(name="exact", value="exact"), app_commands.Choice(name="anywhere", value="anywhere")])
+async def autoresponder_edit(interaction: discord.Interaction, trigger: str, message: str | None = None, match_type: str | None = None):
+    guild = guild_only(interaction)
+    trigger = trigger.lower().strip().lstrip(".")
+    row = db_one("SELECT * FROM autoresponders WHERE guild_id = ? AND trigger = ?", (guild.id, trigger))
+
+    if not row:
+        await interaction.response.send_message(f"No autoresponder `{trigger}` found.", ephemeral=True)
+        return
+
+    final_message = message if message is not None else row["message"]
+    final_match = match_type if match_type is not None else (row["match_type"] or "exact")
+    db_run("UPDATE autoresponders SET message = ?, match_type = ? WHERE guild_id = ? AND trigger = ?", (final_message, final_match, guild.id, trigger))
+
+    await interaction.response.send_message(f"{CHECK} Autoresponder `{trigger}` updated! (match: {final_match})", ephemeral=True)
+
+
+@bot.tree.command(name="autoresponder_remove", description="Delete an autoresponder trigger")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(trigger="Trigger to delete")
+async def autoresponder_remove(interaction: discord.Interaction, trigger: str):
+    guild = guild_only(interaction)
+    trigger = trigger.lower().strip().lstrip(".")
+    deleted = db_run("DELETE FROM autoresponders WHERE guild_id = ? AND trigger = ?", (guild.id, trigger))
+
+    msg = f"Autoresponder `{trigger}` deleted." if deleted else f"No autoresponder `{trigger}` found."
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.tree.command(name="autoresponder_list", description="List all autoresponder triggers")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def autoresponder_list(interaction: discord.Interaction):
+    guild = guild_only(interaction)
+    rows = db_all("SELECT trigger, message, match_type FROM autoresponders WHERE guild_id = ? ORDER BY trigger", (guild.id,))
+
+    if not rows:
+        await interaction.response.send_message("No autoresponders set up yet.", ephemeral=True)
+        return
+
+    # 25 fields per embed max, 10 embeds per message
+    embeds = []
+    for i in range(0, len(rows), 25):
+        chunk = rows[i:i + 25]
+        title = "Autoresponders" if len(rows) <= 25 else f"Autoresponders ({i // 25 + 1}/{(len(rows) + 24) // 25})"
+        embed = discord.Embed(title=title, color=get_theme_color("pink"))
+        for row in chunk:
+            preview = row["message"][:60] + ("..." if len(row["message"]) > 60 else "")
+            embed.add_field(name=f"`{row['trigger']}` - {row['match_type'] or 'exact'}"[:256], value=preview or "\u200b", inline=False)
+        embeds.append(embed)
+
+    await interaction.response.send_message(embeds=embeds[:10], ephemeral=True)
+    for i in range(10, len(embeds), 10):
+        await interaction.followup.send(embeds=embeds[i:i + 10], ephemeral=True)
 
 
 # ------------------------------------------------------------
