@@ -1403,6 +1403,47 @@ async def price_command(
 
 
 # ------------------------------------------------------------
+# Commands - Role Management
+# ------------------------------------------------------------
+
+role_group = app_commands.Group(name="role", description="Role management")
+
+@role_group.command(name="add", description="Add a role to a user")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.describe(user="User", role="Role")
+async def role_add(interaction: discord.Interaction, user: discord.Member, role: discord.Role):
+    guild_only(interaction)
+    if role in user.roles:
+        await interaction.response.send_message(f"{user.mention} already has {role.mention}.", ephemeral=True)
+        return
+
+    try:
+        await user.add_roles(role)
+        await interaction.response.send_message(f"{CHECK} Added {role.mention} to {user.mention}.")
+    except discord.Forbidden:
+        await interaction.response.send_message("I don't have permission to assign that role.", ephemeral=True)
+
+
+@role_group.command(name="remove", description="Remove a role from a user")
+@app_commands.checks.has_permissions(manage_roles=True)
+@app_commands.describe(user="User", role="Role")
+async def role_remove(interaction: discord.Interaction, user: discord.Member, role: discord.Role):
+    guild_only(interaction)
+    if role not in user.roles:
+        await interaction.response.send_message(f"{user.mention} doesn't have {role.mention}.", ephemeral=True)
+        return
+
+    try:
+        await user.remove_roles(role)
+        await interaction.response.send_message(f"{CHECK} Removed {role.mention} from {user.mention}.")
+    except discord.Forbidden:
+        await interaction.response.send_message("I don't have permission to remove that role.", ephemeral=True)
+
+
+bot.tree.add_command(role_group)
+
+
+# ------------------------------------------------------------
 # Commands - Roblox
 # ------------------------------------------------------------
 
