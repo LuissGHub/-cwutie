@@ -63,6 +63,18 @@ SETTINGS_COLUMNS = [
     "pay_pp_text", "pay_pp_label", "pay_pp_emoji",
 ]
 
+IMAGE_RESPONDER_COLUMNS = [
+    ("color", "TEXT DEFAULT 'pink'"),
+    ("thumbnail_url", "TEXT"),
+    ("footer", "TEXT"),
+    ("footer_icon", "TEXT"),
+    ("as_embed", "INTEGER DEFAULT 1"),
+    ("image_url2", "TEXT"),
+    ("title", "TEXT"),
+    ("image_blob", "BLOB"),
+    ("image_name", "TEXT"),
+]
+
 # ------------------------------------------------------------
 # Database Helpers
 # ------------------------------------------------------------
@@ -125,6 +137,35 @@ def init_db() -> None:
         """
     )
 
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS image_responders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            trigger TEXT NOT NULL,
+            image_url TEXT NOT NULL DEFAULT '',
+            caption TEXT,
+            match_type TEXT DEFAULT 'exact',
+            color TEXT DEFAULT 'pink',
+            thumbnail_url TEXT,
+            footer TEXT,
+            footer_icon TEXT,
+            as_embed INTEGER DEFAULT 1,
+            image_url2 TEXT,
+            title TEXT,
+            image_blob BLOB,
+            image_name TEXT,
+            UNIQUE(guild_id, trigger)
+        )
+        """
+    )
+
+    for col, coldef in IMAGE_RESPONDER_COLUMNS:
+        try:
+            cur.execute(f"ALTER TABLE image_responders ADD COLUMN {col} {coldef}")
+        except sqlite3.OperationalError:
+            pass
+
     # used by /remind (DM template)
     cur.execute(
         """
@@ -183,9 +224,33 @@ def get_theme_color(name: str | None) -> int:
     return THEMES["pink"]
 
 
-def build_embed(*, title: str | None = None, description: str | None = None, theme: str = "pink") -> discord.Embed:
-    safe_desc = description if (title or description) else "​"
-    return discord.Embed(title=title, description=safe_desc, color=get_theme_color(theme))
+def build_embed(
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    theme: str = "pink",
+    image: str | None = None,
+    thumbnail: str | None = None,
+    footer: str | None = None,
+    footer_icon: str | None = None,
+    user_avatar_url: str | None = None,
+) -> discord.Embed:
+    safe_desc = description
+    if not title and not safe_desc and not image:
+        safe_desc = "\u200b"
+
+    embed = discord.Embed(title=title, description=safe_desc, color=get_theme_color(theme))
+
+    if image:
+        embed.set_image(url=image)
+    if user_avatar_url:
+        embed.set_thumbnail(url=user_avatar_url)
+    elif thumbnail:
+        embed.set_thumbnail(url=thumbnail)
+    if footer:
+        embed.set_footer(text=footer, icon_url=footer_icon or None)
+
+    return embed
 
 
 def guild_only(interaction: discord.Interaction) -> discord.Guild:
@@ -264,6 +329,115 @@ def stored_image_file(blob: bytes | None, name: str | None) -> discord.File | No
     if not blob:
         return None
     return discord.File(io.BytesIO(blob), filename=name or "image.png")
+
+
+CUSTOM_EMOJI_FULL_RE = re.compile(r'^<(a)?:\w+:(\d+)>$')
+
+
+def resolve_icon_url(value: str | None) -> str | None:
+    if not value:
+        return None
+    value = value.strip()
+    m = CUSTOM_EMOJI_FULL_RE.match(value)
+    if m:
+        animated, emoji_id = m.groups()
+        ext = "gif" if animated else "png"
+        return f"https://cdn.discordapp.com/emojis/{emoji_id}.{ext}"
+    return value
+
+
+
+def build_plain_image_content(caption: str | None, image_url: str | None) -> str:
+    caption = (caption or "").strip()
+    image_url = (image_url or "").strip()
+    if caption and image_url:
+        return f"{caption}\n{image_url}"
+    return caption or image_url
+
+
+# ------------------------------------------------------------
+# Image Responder Helpers
+# ------------------------------------------------------------
+
+async def post_image_responder(channel: discord.abc.Messageable, img) -> None:
+    image_url = img["image_url"] or None
+    blob = img["image_blob"]
+    blob_name = img["image_name"]
+
+    if img["as_embed"] == 0:
+        if not image_url and not blob:
+            if img["caption"]:
+                await channel.send(img["caption"])
+            return
+        file = stored_image_file(blob, blob_name)
+        if file is None and image_url:
+            file = await fetch_image_file(image_url)
+        if file:
+            if img["caption"]:
+                await channel.send(img["caption"])
+            await channel.send(file=file)
+        else:
+            await channel.send(build_plain_image_content(img["caption"], image_url))
+        return
+
+    theme = img["color"] or "pink"
+    file = stored_image_file(blob, blob_name)
+    embed_image = f"attachment://{file.filename}" if file else image_url
+    embed = build_embed(
+        title=img["title"] or None,
+        description=img["caption"] or None,
+        theme=theme,
+        image=embed_image,
+        thumbnail=img["thumbnail_url"] or None,
+        footer=img["footer"] or None,
+        footer_icon=img["footer_icon"] or None,
+    )
+    if file:
+        await channel.send(embed=embed, file=file)
+    else:
+        await channel.send(embed=embed)
+    if img["image_url2"]:
+        embed2 = build_embed(title=None, description=None, theme=theme, image=img["image_url2"])
+        await channel.send(embed=embed2)
+
+
+async def send_responder_preview(
+    interaction: discord.Interaction,
+    header: str,
+    *,
+    title: str | None,
+    caption: str | None,
+    image_url: str | None,
+    image_url2: str | None,
+    color: str | None,
+    thumbnail_url: str | None,
+    footer: str | None,
+    footer_icon: str | None,
+    as_embed: bool,
+    blob: bytes | None = None,
+    blob_name: str | None = None,
+) -> None:
+    file = stored_image_file(blob, blob_name)
+
+    if as_embed:
+        theme = color or "pink"
+        embed_image = f"attachment://{file.filename}" if file else (image_url or None)
+        embeds = [build_embed(title=title or None, description=caption or None, theme=theme, image=embed_image, thumbnail=thumbnail_url or None, footer=footer or None, footer_icon=footer_icon or None)]
+        if image_url2:
+            embeds.append(build_embed(title=None, description=None, theme=theme, image=image_url2))
+        if file:
+            await interaction.followup.send(header, embeds=embeds, file=file, ephemeral=True)
+        else:
+            await interaction.followup.send(header, embeds=embeds, ephemeral=True)
+        return
+
+    if file is None and image_url:
+        file = await fetch_image_file(image_url)
+    if file:
+        await interaction.followup.send(f"{header}\n{caption or ''}".strip(), ephemeral=True)
+        await interaction.followup.send(file=file, ephemeral=True)
+    else:
+        await interaction.followup.send(f"{header}\n{build_plain_image_content(caption, image_url)}".strip(), ephemeral=True)
 
 
 # ------------------------------------------------------------
@@ -923,6 +1097,11 @@ async def on_message(message: discord.Message):
     except Exception as e:
         print(f"Autoresponder failed on message {message.id}: {e!r}")
 
+    try:
+        await run_image_responders(message)
+    except Exception as e:
+        print(f"Image responder failed on message {message.id}: {e!r}")
+
     await handle_vouch_waitlist_removal(message)
 
 
@@ -943,6 +1122,16 @@ async def run_autoresponders(message: discord.Message) -> None:
                 role_ids = [r for r in ar["ping_roles"].split(",") if r]
                 ping_text = " ".join(f"<@&{rid}>" for rid in role_ids) + " "
             await message.channel.send(ping_text + ar["message"].replace("\\n", "\n"))
+            break
+
+
+async def run_image_responders(message: discord.Message) -> None:
+    content_lower = message.content.strip().lower()
+    if not content_lower:
+        return
+    for img in db_all("SELECT * FROM image_responders WHERE guild_id = ?", (message.guild.id,)):
+        if check_trigger(content_lower, img["trigger"], img["match_type"] or "exact"):
+            await post_image_responder(message.channel, img)
             break
 
 
@@ -1156,7 +1345,10 @@ async def vouch_setup(interaction: discord.Interaction, channel: discord.TextCha
 # Commands - Autoresponder
 # ------------------------------------------------------------
 
-@bot.tree.command(name="autoresponder_add", description="Create an autoresponder trigger")
+autoresponder_group = app_commands.Group(name="autoresponder", description="Text autoresponders")
+
+
+@autoresponder_group.command(name="add", description="Create an autoresponder trigger")
 @app_commands.checks.has_permissions(manage_guild=True)
 @app_commands.describe(trigger="Trigger word (with 'exact' match people type .trigger)", message="Response message (\\n for a new line)", match_type="Match type: exact or anywhere")
 @app_commands.choices(match_type=[app_commands.Choice(name="exact", value="exact"), app_commands.Choice(name="anywhere", value="anywhere")])
@@ -1179,7 +1371,7 @@ async def autoresponder_add(interaction: discord.Interaction, trigger: str, mess
         conn.close()
 
 
-@bot.tree.command(name="autoresponder_edit", description="Edit an autoresponder trigger")
+@autoresponder_group.command(name="edit", description="Edit an autoresponder trigger")
 @app_commands.checks.has_permissions(manage_guild=True)
 @app_commands.describe(trigger="Trigger to edit", message="New message", match_type="New match type")
 @app_commands.choices(match_type=[app_commands.Choice(name="exact", value="exact"), app_commands.Choice(name="anywhere", value="anywhere")])
@@ -1199,7 +1391,7 @@ async def autoresponder_edit(interaction: discord.Interaction, trigger: str, mes
     await interaction.response.send_message(f"{CHECK} Autoresponder `{trigger}` updated! (match: {final_match})", ephemeral=True)
 
 
-@bot.tree.command(name="autoresponder_remove", description="Delete an autoresponder trigger")
+@autoresponder_group.command(name="remove", description="Delete an autoresponder trigger")
 @app_commands.checks.has_permissions(manage_guild=True)
 @app_commands.describe(trigger="Trigger to delete")
 async def autoresponder_remove(interaction: discord.Interaction, trigger: str):
@@ -1211,7 +1403,7 @@ async def autoresponder_remove(interaction: discord.Interaction, trigger: str):
     await interaction.response.send_message(msg, ephemeral=True)
 
 
-@bot.tree.command(name="autoresponder_list", description="List all autoresponder triggers")
+@autoresponder_group.command(name="list", description="List all autoresponder triggers")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def autoresponder_list(interaction: discord.Interaction):
     guild = guild_only(interaction)
@@ -1235,6 +1427,262 @@ async def autoresponder_list(interaction: discord.Interaction):
     await interaction.response.send_message(embeds=embeds[:10], ephemeral=True)
     for i in range(10, len(embeds), 10):
         await interaction.followup.send(embeds=embeds[i:i + 10], ephemeral=True)
+
+
+bot.tree.add_command(autoresponder_group)
+
+
+# ------------------------------------------------------------
+# Commands - Image Responder
+# ------------------------------------------------------------
+
+imageresponder_group = app_commands.Group(name="imageresponder", description="Image / embed responders")
+
+
+@imageresponder_group.command(name="add", description="Post an embed or image when a keyword is triggered")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(
+    trigger="Keyword (no leading dot needed - with 'exact' match people type .keyword)",
+    image_url="Image / gif URL (optional if you give a title or caption)",
+    title="Embed title (embed mode only)",
+    caption="Caption text (embed description, or text above the image if not an embed)",
+    match_type="Match type",
+    as_embed="True = post inside an embed (default). False = post the plain image with no embed box",
+    color="Embed color - theme name or hex (embed mode only)",
+    thumbnail_url="Small image shown on the side/corner of the embed (embed mode only)",
+    footer="Small text shown at the bottom of the embed (embed mode only)",
+    footer_icon="Small icon next to the footer text - custom emoji or image URL (embed mode only)",
+    image_url2="Optional 2nd image, posted as its own embed right after the first (embed mode only)",
+)
+@app_commands.choices(match_type=[app_commands.Choice(name="exact", value="exact"), app_commands.Choice(name="anywhere", value="anywhere")])
+async def imageresponder_add(interaction: discord.Interaction, trigger: str, image_url: str | None = None, title: str | None = None, caption: str | None = None, match_type: str = "exact", as_embed: bool = True, color: str = "pink", thumbnail_url: str | None = None, footer: str | None = None, footer_icon: str | None = None, image_url2: str | None = None):
+    guild = guild_only(interaction)
+    trigger = trigger.lower().strip().lstrip(".")
+    if not trigger:
+        await interaction.response.send_message("Give me a trigger keyword.", ephemeral=True)
+        return
+    if not (image_url or title or caption):
+        await interaction.response.send_message("Give me at least an image URL, a title, or a caption.", ephemeral=True)
+        return
+
+    exists = db_one("SELECT id FROM image_responders WHERE guild_id = ? AND trigger = ?", (guild.id, trigger))
+    if exists:
+        await interaction.response.send_message(f"Trigger `{trigger}` already exists. Use `/imageresponder edit {trigger}` to change it.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    blob = blob_name = None
+    if image_url:
+        got = await fetch_image_data(image_url)
+        if not got:
+            await interaction.followup.send("Couldn't download that image - the link may be expired, private, or over 8 MB. Re-upload it and paste a fresh link.", ephemeral=True)
+            return
+        blob, blob_name = got
+
+    caption = caption.replace("\\n", "\n") if caption else caption
+    footer_icon_url = resolve_icon_url(footer_icon)
+    conn = get_db()
+    cur = conn.cursor()
+
+    try:
+        cur.execute(
+            "INSERT INTO image_responders (guild_id, trigger, image_url, caption, match_type, color, thumbnail_url, footer, footer_icon, as_embed, image_url2, title, image_blob, image_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (guild.id, trigger, image_url or "", caption, match_type, color or "pink", thumbnail_url, footer, footer_icon_url, 1 if as_embed else 0, image_url2, title, blob, blob_name),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        await interaction.followup.send(f"Trigger `{trigger}` already exists. Use `/imageresponder edit {trigger}` to change it.", ephemeral=True)
+        return
+    finally:
+        conn.close()
+
+    header = f"{CHECK} Image responder `{trigger}` created! (match: {match_type}, {'embed' if as_embed else 'plain image'})"
+    await send_responder_preview(
+        interaction, header,
+        title=title, caption=caption, image_url=image_url, image_url2=image_url2,
+        color=color, thumbnail_url=thumbnail_url, footer=footer, footer_icon=footer_icon_url,
+        as_embed=as_embed, blob=blob, blob_name=blob_name,
+    )
+
+
+@imageresponder_group.command(name="edit", description="Edit an image responder")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(
+    trigger="Trigger to edit",
+    image_url="New image / gif URL ('none' to remove)",
+    title="New embed title ('none' to remove)",
+    caption="New caption ('none' to remove)",
+    match_type="New match type",
+    as_embed="True = embed, False = plain image with no embed box",
+    color="New embed color - theme name or hex ('none' clears back to pink)",
+    thumbnail_url="New small side image URL ('none' to remove)",
+    footer="New footer text ('none' to remove)",
+    footer_icon="New footer icon - custom emoji or image URL ('none' to remove)",
+    image_url2="New 2nd image URL, posted as its own embed after the first ('none' to remove, embed mode only)",
+)
+@app_commands.choices(match_type=[app_commands.Choice(name="exact", value="exact"), app_commands.Choice(name="anywhere", value="anywhere")])
+async def imageresponder_edit(interaction: discord.Interaction, trigger: str, image_url: str | None = None, title: str | None = None, caption: str | None = None, match_type: str | None = None, as_embed: bool | None = None, color: str | None = None, thumbnail_url: str | None = None, footer: str | None = None, footer_icon: str | None = None, image_url2: str | None = None):
+    guild = guild_only(interaction)
+    trigger = trigger.lower().strip().lstrip(".")
+    row = db_one("SELECT * FROM image_responders WHERE guild_id = ? AND trigger = ?", (guild.id, trigger))
+
+    if not row:
+        await interaction.response.send_message(f"No image responder `{trigger}` found.", ephemeral=True)
+        return
+
+    final_blob = row["image_blob"]
+    final_blob_name = row["image_name"]
+    needs_download = False
+    if image_url is None:
+        final_image = row["image_url"] or ""
+    elif image_url.lower() == "none":
+        final_image = ""
+        final_blob = None
+        final_blob_name = None
+    else:
+        final_image = image_url
+        needs_download = True
+
+    if title is None:
+        final_title = row["title"]
+    else:
+        final_title = None if title.lower() == "none" else title
+    if caption is None:
+        final_caption = row["caption"]
+    else:
+        final_caption = None if caption.lower() == "none" else caption.replace("\\n", "\n")
+    final_match = match_type if match_type is not None else (row["match_type"] or "exact")
+    if as_embed is None:
+        final_as_embed = 0 if row["as_embed"] == 0 else 1
+    else:
+        final_as_embed = 1 if as_embed else 0
+    final_color = (row["color"] or "pink") if color is None else ("pink" if color.lower() == "none" else color)
+    if thumbnail_url is None:
+        final_thumbnail = row["thumbnail_url"]
+    else:
+        final_thumbnail = None if thumbnail_url.lower() == "none" else thumbnail_url
+    if footer is None:
+        final_footer = row["footer"]
+    else:
+        final_footer = None if footer.lower() == "none" else footer
+    if footer_icon is None:
+        final_footer_icon = row["footer_icon"]
+    else:
+        final_footer_icon = None if footer_icon.lower() == "none" else resolve_icon_url(footer_icon)
+    if image_url2 is None:
+        final_image_url2 = row["image_url2"]
+    else:
+        final_image_url2 = None if image_url2.lower() == "none" else image_url2
+
+    if not (final_image or final_title or final_caption):
+        await interaction.response.send_message("That would leave the responder empty - it needs at least an image, a title, or a caption.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    if needs_download:
+        got = await fetch_image_data(final_image)
+        if not got:
+            await interaction.followup.send("Couldn't download that image - the link may be expired, private, or over 8 MB. Re-upload it and paste a fresh link. (Nothing was changed.)", ephemeral=True)
+            return
+        final_blob, final_blob_name = got
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE image_responders SET image_url = ?, title = ?, caption = ?, match_type = ?, as_embed = ?, color = ?, thumbnail_url = ?, footer = ?, footer_icon = ?, image_url2 = ?, image_blob = ?, image_name = ? WHERE guild_id = ? AND trigger = ?",
+        (final_image, final_title, final_caption, final_match, final_as_embed, final_color, final_thumbnail, final_footer, final_footer_icon, final_image_url2, final_blob, final_blob_name, guild.id, trigger),
+    )
+    conn.commit()
+    conn.close()
+
+    header = f"{CHECK} Image responder `{trigger}` updated! (match: {final_match}, {'embed' if final_as_embed else 'plain image'})"
+    await send_responder_preview(
+        interaction, header,
+        title=final_title, caption=final_caption, image_url=final_image, image_url2=final_image_url2,
+        color=final_color, thumbnail_url=final_thumbnail, footer=final_footer, footer_icon=final_footer_icon,
+        as_embed=bool(final_as_embed), blob=final_blob, blob_name=final_blob_name,
+    )
+
+
+@imageresponder_group.command(name="remove", description="Delete an image responder")
+@app_commands.checks.has_permissions(manage_guild=True)
+@app_commands.describe(trigger="Keyword to delete")
+async def imageresponder_remove(interaction: discord.Interaction, trigger: str):
+    guild = guild_only(interaction)
+    trigger = trigger.lower().strip().lstrip(".")
+    deleted = db_run("DELETE FROM image_responders WHERE guild_id = ? AND trigger = ?", (guild.id, trigger))
+
+    msg = f"Image responder `{trigger}` deleted." if deleted else f"No image responder `{trigger}` found."
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@imageresponder_group.command(name="list", description="List all image responders")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def imageresponder_list(interaction: discord.Interaction):
+    guild = guild_only(interaction)
+    await interaction.response.defer(ephemeral=True)
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT trigger, image_url, caption, match_type, color, thumbnail_url, footer, as_embed, image_url2, title, "
+        "(image_blob IS NOT NULL) AS has_copy FROM image_responders WHERE guild_id = ? ORDER BY trigger",
+        (guild.id,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+
+    if not rows:
+        await interaction.followup.send("No image responders set up yet.", ephemeral=True)
+        return
+
+    EMBED_CHAR_BUDGET = 4500
+    pages: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    current_chars = 0
+
+    for row in rows:
+        is_embed = row["as_embed"] != 0
+        title_text = f"\nTitle: {row['title'][:80]}" if is_embed and row["title"] else ""
+        if row["image_url"]:
+            image_text = f"[image]({row['image_url']})" + ("" if row["has_copy"] else " no saved copy - re-save with /imageresponder edit")
+        else:
+            image_text = "*(no image)*"
+        caption_text = f"\nCaption: {row['caption'][:60]}" if row["caption"] else ""
+        mode_text = f"\nMode: {'embed' if is_embed else 'plain image'}"
+        if is_embed:
+            thumb_text = f"\nSide image: [link]({row['thumbnail_url']})" if row["thumbnail_url"] else ""
+            color_text = f"\nColor: {row['color'] or 'pink'}"
+            footer_text = f"\nFooter: {row['footer'][:60]}" if row["footer"] else ""
+            image2_text = f"\n2nd image: [link]({row['image_url2']})" if row["image_url2"] else ""
+        else:
+            thumb_text = color_text = footer_text = image2_text = ""
+
+        name = f"`{row['trigger']}` - {row['match_type'] or 'exact'}"[:256]
+        value = f"{image_text}{title_text}{caption_text}{mode_text}{color_text}{thumb_text}{footer_text}{image2_text}"[:1024]
+        size = len(name) + len(value)
+
+        if current and (len(current) >= 25 or current_chars + size > EMBED_CHAR_BUDGET):
+            pages.append(current)
+            current = []
+            current_chars = 0
+        current.append((name, value))
+        current_chars += size
+
+    if current:
+        pages.append(current)
+
+    for idx, page in enumerate(pages, start=1):
+        page_title = f"Image Responders (page {idx}/{len(pages)})" if len(pages) > 1 else "Image Responders"
+        embed = discord.Embed(title=page_title, color=get_theme_color("pink"))
+        for name, value in page:
+            embed.add_field(name=name, value=value, inline=False)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+
+bot.tree.add_command(imageresponder_group)
 
 
 # ------------------------------------------------------------
