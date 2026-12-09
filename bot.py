@@ -1403,6 +1403,42 @@ async def price_command(
 
 
 # ------------------------------------------------------------
+# Commands - Channel Access
+# ------------------------------------------------------------
+
+@bot.tree.command(name="adduser", description="Add a user to the channel you're in (gives them view + send access)")
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.describe(user="User to add to this channel")
+async def adduser(interaction: discord.Interaction, user: discord.Member):
+    guild_only(interaction)
+    channel = interaction.channel
+
+    try:
+        await channel.set_permissions(user, view_channel=True, send_messages=True, read_message_history=True)
+    except discord.Forbidden:
+        await interaction.response.send_message("I don't have permission to edit this channel's permissions.", ephemeral=True)
+        return
+
+    await interaction.response.send_message(f"{CHECK} Added {user.mention} to {channel.mention}.", ephemeral=True)
+
+
+@bot.tree.command(name="removeuser", description="Remove a user from the channel you're in")
+@app_commands.checks.has_permissions(manage_channels=True)
+@app_commands.describe(user="User to remove from this channel")
+async def removeuser(interaction: discord.Interaction, user: discord.Member):
+    guild_only(interaction)
+    channel = interaction.channel
+
+    try:
+        await channel.set_permissions(user, overwrite=None)
+    except discord.Forbidden:
+        await interaction.response.send_message("I don't have permission to edit this channel's permissions.", ephemeral=True)
+        return
+
+    await interaction.response.send_message(f"{CHECK} Removed {user.mention} from {channel.mention}.", ephemeral=True)
+
+
+# ------------------------------------------------------------
 # Commands - Role Management
 # ------------------------------------------------------------
 
