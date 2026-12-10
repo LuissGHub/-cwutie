@@ -2066,6 +2066,64 @@ async def ban_prefix(ctx: commands.Context, *, args: str = ""):
     await ctx.send(msg)
 
 
+UNBAN_USAGE = "**Usage:** `.unban <@user, ID, or username> [reason]`"
+
+
+@bot.command(name="unban")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+async def unban_prefix(ctx: commands.Context, *, args: str = ""):
+    guild = ctx.guild
+    tokens = args.split()
+    if not tokens:
+        await ctx.send(UNBAN_USAGE)
+        return
+
+    query = tokens[0]
+    reason = " ".join(tokens[1:]) or None
+
+    m = USER_MENTION_RE.match(query)
+    raw = m.group(1) if m else query
+
+    ban_entry = None
+    try:
+        if raw.isdigit():
+            ban_entry = await guild.fetch_ban(discord.Object(id=int(raw)))
+        else:
+            # Not an ID - look the name up in the ban list.
+            wanted = query.lower()
+            async for entry in guild.bans(limit=None):
+                if entry.user.name.lower() == wanted or str(entry.user).lower() == wanted:
+                    ban_entry = entry
+                    break
+    except discord.NotFound:
+        ban_entry = None
+    except discord.Forbidden:
+        await ctx.send("I don't have permission to view bans (I need the Ban Members permission).")
+        return
+
+    if ban_entry is None:
+        await ctx.send("I couldn't find that user in the ban list.")
+        return
+
+    audit_reason = f"{reason or 'No reason given'} (unbanned by {ctx.author} [{ctx.author.id}])"[:512]
+    try:
+        await guild.unban(ban_entry.user, reason=audit_reason)
+    except discord.Forbidden:
+        await ctx.send("I don't have permission to unban that user.")
+        return
+    except discord.HTTPException as e:
+        await ctx.send(f"Couldn't unban them: {str(e)[:150]}")
+        return
+
+    db_run("UPDATE temp_bans SET done = 1 WHERE guild_id = ? AND user_id = ? AND done = 0", (guild.id, ban_entry.user.id))
+
+    msg = f"{CHECK} Unbanned **{ban_entry.user}**."
+    if reason:
+        msg += f"\n**Reason:** {reason}"
+    await ctx.send(msg)
+
+
 @tasks.loop(seconds=TEMPBAN_CHECK_INTERVAL_SECONDS)
 async def check_temp_bans():
     now = datetime.now(timezone.utc)
