@@ -8,11 +8,11 @@ import io
 import aiohttp
 import re
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -165,6 +165,18 @@ def init_db() -> None:
             cur.execute(f"ALTER TABLE image_responders ADD COLUMN {col} {coldef}")
         except sqlite3.OperationalError:
             pass
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS temp_bans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            unban_time TEXT NOT NULL,
+            done INTEGER DEFAULT 0
+        )
+        """
+    )
 
     # used by /remind (DM template)
     cur.execute(
@@ -974,6 +986,8 @@ async def on_ready():
     init_db()
     init_price_table()
     bot.add_view(PaymentView())
+    if not check_temp_bans.is_running():
+        check_temp_bans.start()
     print(f"Bot user: {bot.user}")
     synced = await bot.tree.sync()
     print(f"Synced {len(synced)} global command(s)")
@@ -1002,6 +1016,19 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
             await interaction.response.send_message(msg, ephemeral=True)
     except discord.HTTPException:
         pass
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError):
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.NoPrivateMessage):
+        await ctx.send("This command only works in a server.")
+    elif isinstance(error, commands.MissingPermissions):
+        await ctx.send("You don't have permission to use this command.")
+    else:
+        print(f"[COMMAND ERROR] .{ctx.command.name if ctx.command else '?'}: {error!r}")
+        await ctx.send("Something went wrong running that command. It's been logged.")
 
 
 @bot.event
@@ -1102,6 +1129,8 @@ async def on_member_remove(member: discord.Member):
         print(f"Quick-leave: failed to ban {member.id}: {e!r}")
         return
 
+    db_run("UPDATE temp_bans SET done = 1 WHERE guild_id = ? AND user_id = ? AND done = 0", (guild.id, member.id))
+
     log_channel = guild.get_channel(int(settings["quickleave_log_channel_id"])) if settings["quickleave_log_channel_id"] else None
     if not log_channel:
         return
@@ -1122,7 +1151,12 @@ async def on_member_remove(member: discord.Member):
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author.bot or not message.guild:
+    if message.author.bot:
+        return
+
+    await bot.process_commands(message)
+
+    if not message.guild:
         return
 
     try:
@@ -1884,6 +1918,191 @@ async def ap_command(interaction: discord.Interaction, roblox_user: str, roblox_
         await interaction.response.send_message("That's over Discord's 2000 character limit - shorten an answer.", ephemeral=True)
         return
     await interaction.response.send_message(text, allowed_mentions=FORM_MENTIONS)
+
+
+# ------------------------------------------------------------
+# Commands - Moderation (.ban)
+# ------------------------------------------------------------
+
+TEMPBAN_CHECK_INTERVAL_SECONDS = 60
+
+DURATION_RE = re.compile(r"(\d+)\s*([smhdw])", re.IGNORECASE)
+DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+PERMANENT_WORDS = {"", "perm", "permanent", "forever", "none"}
+
+
+def parse_duration(raw: str | None) -> timedelta | None:
+    text = (raw or "").strip().lower()
+    if text in PERMANENT_WORDS:
+        return None
+    if not re.fullmatch(r"(?:\d+\s*[smhdw]\s*)+", text):
+        raise ValueError("bad duration")
+    seconds = sum(int(n) * DURATION_UNITS[u.lower()] for n, u in DURATION_RE.findall(text))
+    if seconds < 60:
+        raise ValueError("too short")
+    return timedelta(seconds=seconds)
+
+
+async def resolve_user_token(token: str) -> discord.User | None:
+    m = USER_MENTION_RE.match(token)
+    raw = m.group(1) if m else token
+    if not raw.isdigit():
+        return None
+    try:
+        return await bot.fetch_user(int(raw))
+    except discord.NotFound:
+        return None
+
+
+BAN_USAGE = (
+    "**Usage:** `.ban <@user or ID> [duration] [reason] [-d <delete window>]`\n"
+    "`.ban @user` - permanent\n"
+    "`.ban @user 7d spamming` - 7 day ban\n"
+    "`.ban @user perm scam -d 24h` - permanent, and delete their last 24 hours of messages\n"
+    "*Duration: `30m`, `12h`, `7d`, `2w`, `1w2d`. Delete window: up to `7d`.*"
+)
+
+
+@bot.command(name="ban")
+@commands.guild_only()
+@commands.has_permissions(ban_members=True)
+async def ban_prefix(ctx: commands.Context, *, args: str = ""):
+    guild = ctx.guild
+    moderator = ctx.author
+    tokens = args.split()
+
+    delete_seconds = 0
+    if "-d" in tokens:
+        i = tokens.index("-d")
+        if i + 1 >= len(tokens):
+            await ctx.send(BAN_USAGE)
+            return
+        try:
+            window = parse_duration(tokens[i + 1])
+        except ValueError:
+            window = None
+        if window is None or window > timedelta(days=7):
+            await ctx.send("The `-d` delete window needs a time between `1m` and `7d` (e.g. `-d 24h`).")
+            return
+        delete_seconds = int(window.total_seconds())
+        del tokens[i:i + 2]
+
+    if not tokens:
+        await ctx.send(BAN_USAGE)
+        return
+
+    user = await resolve_user_token(tokens[0])
+    if user is None:
+        await ctx.send("I couldn't find that user. Mention them or paste their user ID.\n" + BAN_USAGE)
+        return
+
+    rest = tokens[1:]
+    delta = None
+    if rest:
+        if rest[0].lower() in PERMANENT_WORDS:
+            rest = rest[1:]
+        else:
+            try:
+                delta = parse_duration(rest[0])
+                rest = rest[1:]
+            except ValueError:
+                pass
+    reason = " ".join(rest) or None
+
+    if user.id == moderator.id:
+        await ctx.send("You can't ban yourself.")
+        return
+    if bot.user and user.id == bot.user.id:
+        await ctx.send("I can't ban myself.")
+        return
+    if user.id == guild.owner_id:
+        await ctx.send("You can't ban the server owner.")
+        return
+
+    target_member = guild.get_member(user.id)
+    if target_member is not None:
+        if moderator.id != guild.owner_id and target_member.top_role >= moderator.top_role:
+            await ctx.send("You can't ban someone whose highest role is equal to or above yours.")
+            return
+        if target_member.top_role >= guild.me.top_role:
+            await ctx.send("I can't ban them - their highest role is equal to or above mine. Move my role higher in Server Settings → Roles.")
+            return
+
+    unban_at = datetime.now(timezone.utc) + delta if delta else None
+
+    audit_reason = f"{reason or 'No reason given'} (banned by {moderator} [{moderator.id}]"
+    audit_reason += f", unbans {unban_at.strftime('%Y-%m-%d %H:%M UTC')})" if unban_at else ")"
+
+    try:
+        await guild.ban(user, reason=audit_reason[:512], delete_message_seconds=delete_seconds)
+    except discord.Forbidden:
+        await ctx.send("I don't have permission to ban that user (I need the Ban Members permission and a high enough role).")
+        return
+    except discord.NotFound:
+        await ctx.send("I couldn't find that user.")
+        return
+    except discord.HTTPException as e:
+        await ctx.send(f"Couldn't ban them: {str(e)[:150]}")
+        return
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("UPDATE temp_bans SET done = 1 WHERE guild_id = ? AND user_id = ? AND done = 0", (guild.id, user.id))
+    if unban_at:
+        cur.execute(
+            "INSERT INTO temp_bans (guild_id, user_id, unban_time, done) VALUES (?, ?, ?, 0)",
+            (guild.id, user.id, unban_at.isoformat()),
+        )
+    conn.commit()
+    conn.close()
+
+    msg = f"{CHECK} Banned **{user}**."
+    if unban_at:
+        msg += f"\n**Duration:** unbans <t:{int(unban_at.timestamp())}:R>"
+    else:
+        msg += "\n**Duration:** permanent"
+    if reason:
+        msg += f"\n**Reason:** {reason}"
+    await ctx.send(msg)
+
+
+@tasks.loop(seconds=TEMPBAN_CHECK_INTERVAL_SECONDS)
+async def check_temp_bans():
+    now = datetime.now(timezone.utc)
+    rows = db_all("SELECT * FROM temp_bans WHERE done = 0")
+
+    for row in rows:
+        try:
+            unban_time = datetime.fromisoformat(row["unban_time"])
+        except Exception as e:
+            print(f"Bad unban_time on temp ban #{row['id']}: {e}")
+            continue
+        if now < unban_time:
+            continue
+
+        guild = bot.get_guild(row["guild_id"])
+        if not guild:
+            continue
+
+        finished = False
+        try:
+            await guild.unban(discord.Object(id=row["user_id"]), reason="Temporary ban expired")
+            finished = True
+        except discord.NotFound:
+            # Already unbanned by hand - nothing left to do.
+            finished = True
+        except discord.Forbidden:
+            print(f"Missing permission to unban {row['user_id']} in guild {guild.id}; will retry")
+        except Exception as e:
+            print(f"Failed to lift temp ban #{row['id']}: {e!r}")
+
+        if finished:
+            db_run("UPDATE temp_bans SET done = 1 WHERE id = ?", (row["id"],))
+
+
+@check_temp_bans.before_loop
+async def before_check_temp_bans():
+    await bot.wait_until_ready()
 
 
 # ------------------------------------------------------------
