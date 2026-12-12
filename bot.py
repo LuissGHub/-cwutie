@@ -924,8 +924,8 @@ class PriceEmbedModal(discord.ui.Modal, title="Edit the /price embed"):
         settings = get_settings(guild.id)
         sample = [
             price_line(settings, "locket", 600, 5),
-            price_line(settings, "regular upload", 1500, 14),
-            price_line(settings, "total", 2100, 19),
+            price_line(settings, "tiara", 800, 7),
+            price_line(settings, "total", 1400, 12),
         ]
         embed = discord.Embed(description=build_price_description(settings, sample)[:4096], color=get_theme_color(price_text(settings, "price_color")))
         files = apply_price_images(embed, guild.id)
@@ -2301,45 +2301,26 @@ async def logoshowcase_command(interaction: discord.Interaction, image: discord.
 ROBUX_EMOJI = "<:001DNSggcwutierbx:1574519900100366427>"
 
 # starting prices - copied into the database the first time a server uses /price, then edited with /pricing edit
-# category -> [(key, label, usd, robux)]
-DEFAULT_PRICES = {
-    "item": [
-        # necklaces
-        ("simple_necklace", "simple necklace", 2, 300),
-        ("one_name_necklace", "one name necklace", 7, 800),
-        ("two_name_necklace", "two name necklace", 13, 1400),
-        ("locket", "locket", 5, 600),
-        ("cuban_chain", "cuban chain", 9, 1000),
-        # other ugc
-        ("sticky_note_cape", "sticky note / cape", 3, 400),
-        ("hairclip_headsign_bows", "hairclip / headsign / bows", 5, 600),
-        ("tiara", "tiara", 7, 800),
-        ("backpack", "backpack", 10, 1100),
-    ],
-    "upload": [
-        ("self_upload", "self upload", 0, 0),
-        ("regular_upload", "regular upload", 14, 1500),
-        ("limited_upload", "limited upload", 3, 350),
-    ],
-    "fastpass": [
-        ("normal_fastpass", "normal fastpass", 7, 750),
-        ("same_day_fastpass", "same day fastpass", 10, 1100),
-    ],
-    # add-ons can be repriced but not removed (each one has its own /price option)
-    "addon": [
-        ("custom_charms", "custom charms", 2, 250),
-        ("text_designs", "text designs", 3, 350),
-        ("body_change", "body change", 1, 100),
-        ("extra_copy", "extra copy", 1, 100),
-    ],
-}
+# (key, label, usd, robux)
+DEFAULT_PRICES = [
+    # necklaces
+    ("simple_necklace", "simple necklace", 2, 300),
+    ("one_name_necklace", "one name necklace", 7, 800),
+    ("two_name_necklace", "two name necklace", 13, 1400),
+    ("locket", "locket", 5, 600),
+    ("cuban_chain", "cuban chain", 9, 1000),
+    # other ugc
+    ("sticky_note_cape", "sticky note / cape", 3, 400),
+    ("hairclip_headsign_bows", "hairclip / headsign / bows", 5, 600),
+    ("tiara", "tiara", 7, 800),
+    ("backpack", "backpack", 10, 1100),
+]
 
-# the one item with special pricing: extra two name necklaces are charged as body changes
-TWO_NAME_KEY = "two_name_necklace"
+PRICE_CATEGORY = "item"
 
-PRICE_CATEGORY_NAMES = {"item": "items", "upload": "upload options", "fastpass": "fastpasses", "addon": "add-ons"}
-PRICE_CATEGORY_CHOICES = [app_commands.Choice(name=v, value=k) for k, v in PRICE_CATEGORY_NAMES.items()]
-ADDABLE_CATEGORY_CHOICES = [c for c in PRICE_CATEGORY_CHOICES if c.value != "addon"]
+# bump this whenever DEFAULT_PRICES changes - servers on an older version get their
+# whole price list swapped for the new defaults once, then /pricing edits stick again
+PRICE_DEFAULTS_VERSION = "3"
 
 
 def init_price_table() -> None:
@@ -2362,55 +2343,37 @@ def init_price_table() -> None:
     conn.close()
 
 
-# bump this whenever DEFAULT_PRICES["item"] changes - servers on an older version get their
-# item list swapped for the new defaults once (uploads, fastpasses and add-ons are left alone)
-PRICE_DEFAULTS_VERSION = "2"
-
-
-def _insert_default_prices(conn, guild_id: int, categories) -> None:
-    for category in categories:
-        for pos, (key, label, usd, robux) in enumerate(DEFAULT_PRICES[category]):
-            conn.execute(
-                "INSERT OR IGNORE INTO price_items (guild_id, category, key, label, usd, robux, position) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (guild_id, category, key, label, usd, robux, pos),
-            )
-
-
-def seed_prices(guild_id: int) -> None:
-    has_rows = db_one("SELECT 1 FROM price_items WHERE guild_id = ? LIMIT 1", (guild_id,))
-    if has_rows:
+def seed_prices(guild_id: int, force: bool = False) -> None:
+    if not force:
         settings = get_settings(guild_id)
-        if settings and settings["price_defaults_version"] == PRICE_DEFAULTS_VERSION:
+        up_to_date = settings and settings["price_defaults_version"] == PRICE_DEFAULTS_VERSION
+        has_rows = db_one("SELECT 1 FROM price_items WHERE guild_id = ? LIMIT 1", (guild_id,))
+        if up_to_date and has_rows:
             return
-        # older defaults - replace just the item list with the new one
-        conn = get_db()
-        conn.execute("DELETE FROM price_items WHERE guild_id = ? AND category = 'item'", (guild_id,))
-        _insert_default_prices(conn, guild_id, ["item"])
-        conn.commit()
-        conn.close()
-    else:
-        conn = get_db()
-        _insert_default_prices(conn, guild_id, DEFAULT_PRICES.keys())
-        conn.commit()
-        conn.close()
+    conn = get_db()
+    # clears everything, including old uploads / fastpasses / add-ons from earlier versions
+    conn.execute("DELETE FROM price_items WHERE guild_id = ?", (guild_id,))
+    for pos, (key, label, usd, robux) in enumerate(DEFAULT_PRICES):
+        conn.execute(
+            "INSERT INTO price_items (guild_id, category, key, label, usd, robux, position) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (guild_id, PRICE_CATEGORY, key, label, usd, robux, pos),
+        )
+    conn.commit()
+    conn.close()
     upsert_settings(guild_id, price_defaults_version=PRICE_DEFAULTS_VERSION)
 
 
-def get_price_rows(guild_id: int, category: str) -> list:
+def get_price_rows(guild_id: int) -> list:
     seed_prices(guild_id)
-    conn = get_db()
-    try:
-        return conn.execute(
-            "SELECT * FROM price_items WHERE guild_id = ? AND category = ? ORDER BY position, label",
-            (guild_id, category),
-        ).fetchall()
-    finally:
-        conn.close()
+    return db_all(
+        "SELECT * FROM price_items WHERE guild_id = ? AND category = ? ORDER BY position, label",
+        (guild_id, PRICE_CATEGORY),
+    )
 
 
-def get_price_row(guild_id: int, category: str, key: str):
+def get_price_row(guild_id: int, key: str):
     seed_prices(guild_id)
-    return db_one("SELECT * FROM price_items WHERE guild_id = ? AND category = ? AND key = ?", (guild_id, category, key))
+    return db_one("SELECT * FROM price_items WHERE guild_id = ? AND category = ? AND key = ?", (guild_id, PRICE_CATEGORY, key))
 
 
 def fmt_usd(value) -> str:
@@ -2441,33 +2404,16 @@ def slugify(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_") or "item"
 
 
-async def _price_choices(interaction: discord.Interaction, category: str | None, current: str):
-    if not interaction.guild_id or not category:
+async def item_autocomplete(interaction: discord.Interaction, current: str):
+    if not interaction.guild_id:
         return []
     out = []
-    for r in get_price_rows(interaction.guild_id, category):
+    for r in get_price_rows(interaction.guild_id):
         name = f"{r['label']} - ${fmt_usd(r['usd'])} / {r['robux']:,}r"
         if current and current.lower() not in name.lower():
             continue
         out.append(app_commands.Choice(name=name[:100], value=r["key"]))
     return out[:25]
-
-
-async def item_autocomplete(interaction: discord.Interaction, current: str):
-    return await _price_choices(interaction, "item", current)
-
-
-async def upload_autocomplete(interaction: discord.Interaction, current: str):
-    return await _price_choices(interaction, "upload", current)
-
-
-async def fastpass_autocomplete(interaction: discord.Interaction, current: str):
-    return await _price_choices(interaction, "fastpass", current)
-
-
-async def entry_autocomplete(interaction: discord.Interaction, current: str):
-    # used by /pricing edit and /pricing remove - lists whatever is in the category picked first
-    return await _price_choices(interaction, getattr(interaction.namespace, "category", None), current)
 
 
 pricing_group = app_commands.Group(
@@ -2482,36 +2428,31 @@ pricing_group = app_commands.Group(
 @app_commands.checks.has_permissions(manage_guild=True)
 async def price_list(interaction: discord.Interaction):
     guild = guild_only(interaction)
-    embed = discord.Embed(title="Prices", color=get_theme_color("pink"))
-    for category, title in PRICE_CATEGORY_NAMES.items():
-        rows = get_price_rows(guild.id, category)
-        value = "\n".join(f"{r['label']} - ${fmt_usd(r['usd'])} / {r['robux']:,}r" for r in rows) or "*(none)*"
-        embed.add_field(name=title, value=value[:1024], inline=False)
+    rows = get_price_rows(guild.id)
+    value = "\n".join(f"{r['label']} - ${fmt_usd(r['usd'])} / {r['robux']:,}r" for r in rows) or "*(none)*"
+    embed = discord.Embed(title="Prices", description=value[:4096], color=get_theme_color("pink"))
     embed.set_footer(text="Change one with /pricing edit, add one with /pricing add")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
-@pricing_group.command(name="edit", description="Change the price (or name) of an item, upload, fastpass, or add-on")
+@pricing_group.command(name="edit", description="Change the price (or name) of an item")
 @app_commands.checks.has_permissions(manage_guild=True)
 @app_commands.describe(
-    category="What kind of thing you're editing (pick this first)",
     name="Which one to edit",
     usd="New $ price (leave empty to keep)",
     robux="New Robux price (leave empty to keep)",
     new_name="Rename it (leave empty to keep)",
 )
-@app_commands.choices(category=PRICE_CATEGORY_CHOICES)
-@app_commands.autocomplete(name=entry_autocomplete)
+@app_commands.autocomplete(name=item_autocomplete)
 async def price_edit(
     interaction: discord.Interaction,
-    category: str,
     name: str,
     usd: app_commands.Range[float, 0, 100000] | None = None,
     robux: app_commands.Range[int, 0, 10000000] | None = None,
     new_name: str | None = None,
 ):
     guild = guild_only(interaction)
-    row = get_price_row(guild.id, category, name)
+    row = get_price_row(guild.id, name)
     if not row:
         await interaction.response.send_message("I couldn't find that one - pick it from the list that pops up.", ephemeral=True)
         return
@@ -2524,7 +2465,7 @@ async def price_edit(
     final_label = new_name.strip()[:80] if new_name and new_name.strip() else row["label"]
     db_run(
         "UPDATE price_items SET usd = ?, robux = ?, label = ? WHERE guild_id = ? AND category = ? AND key = ?",
-        (final_usd, final_robux, final_label, guild.id, category, name),
+        (final_usd, final_robux, final_label, guild.id, PRICE_CATEGORY, name),
     )
     await interaction.response.send_message(
         f"{CHECK} **{final_label}** is now ${fmt_usd(final_usd)} / {final_robux:,}r",
@@ -2532,13 +2473,11 @@ async def price_edit(
     )
 
 
-@pricing_group.command(name="add", description="Add a new item, upload option, or fastpass to /price")
+@pricing_group.command(name="add", description="Add a new item to /price")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(category="What kind of thing it is", name="Name shown on the price embed (e.g. charm bracelet)", usd="$ price", robux="Robux price")
-@app_commands.choices(category=ADDABLE_CATEGORY_CHOICES)
+@app_commands.describe(name="Name shown on the price embed (e.g. charm bracelet)", usd="$ price", robux="Robux price")
 async def price_add(
     interaction: discord.Interaction,
-    category: str,
     name: str,
     usd: app_commands.Range[float, 0, 100000],
     robux: app_commands.Range[int, 0, 10000000],
@@ -2549,40 +2488,39 @@ async def price_add(
         await interaction.response.send_message("Give it a name.", ephemeral=True)
         return
 
-    rows = get_price_rows(guild.id, category)
+    rows = get_price_rows(guild.id)
     if any(r["label"].lower() == label.lower() for r in rows):
         await interaction.response.send_message(f"**{label}** already exists - use `/pricing edit` to change it.", ephemeral=True)
         return
     if len(rows) >= 25:
-        await interaction.response.send_message("That list is full (Discord shows 25 options max). Remove one first.", ephemeral=True)
+        await interaction.response.send_message("The list is full (Discord shows 25 options max). Remove one first.", ephemeral=True)
         return
 
     base = slugify(label)
     key, n = base, 2
-    while get_price_row(guild.id, category, key):
+    while get_price_row(guild.id, key):
         key, n = f"{base}_{n}", n + 1
     position = max((r["position"] for r in rows), default=-1) + 1
 
     db_run(
         "INSERT INTO price_items (guild_id, category, key, label, usd, robux, position) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (guild.id, category, key, label, usd, robux, position),
+        (guild.id, PRICE_CATEGORY, key, label, usd, robux, position),
     )
-    await interaction.response.send_message(f"{CHECK} Added **{label}** to {PRICE_CATEGORY_NAMES[category]} - ${fmt_usd(usd)} / {robux:,}r", ephemeral=True)
+    await interaction.response.send_message(f"{CHECK} Added **{label}** - ${fmt_usd(usd)} / {robux:,}r", ephemeral=True)
 
 
-@pricing_group.command(name="remove", description="Remove an item, upload option, or fastpass from /price")
+@pricing_group.command(name="remove", description="Remove an item from /price")
 @app_commands.checks.has_permissions(manage_guild=True)
-@app_commands.describe(category="What kind of thing it is (pick this first)", name="Which one to remove")
-@app_commands.choices(category=ADDABLE_CATEGORY_CHOICES)
-@app_commands.autocomplete(name=entry_autocomplete)
-async def price_remove(interaction: discord.Interaction, category: str, name: str):
+@app_commands.describe(name="Which one to remove")
+@app_commands.autocomplete(name=item_autocomplete)
+async def price_remove(interaction: discord.Interaction, name: str):
     guild = guild_only(interaction)
-    row = get_price_row(guild.id, category, name)
+    row = get_price_row(guild.id, name)
     if not row:
         await interaction.response.send_message("I couldn't find that one - pick it from the list that pops up.", ephemeral=True)
         return
-    db_run("DELETE FROM price_items WHERE guild_id = ? AND category = ? AND key = ?", (guild.id, category, name))
-    await interaction.response.send_message(f"{CHECK} Removed **{row['label']}** from {PRICE_CATEGORY_NAMES[category]}.", ephemeral=True)
+    db_run("DELETE FROM price_items WHERE guild_id = ? AND category = ? AND key = ?", (guild.id, PRICE_CATEGORY, name))
+    await interaction.response.send_message(f"{CHECK} Removed **{row['label']}**.", ephemeral=True)
 
 
 class PriceResetView(discord.ui.View):
@@ -2595,8 +2533,7 @@ class PriceResetView(discord.ui.View):
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message("This isn't your menu.", ephemeral=True)
             return
-        db_run("DELETE FROM price_items WHERE guild_id = ?", (interaction.guild_id,))
-        seed_prices(interaction.guild_id)
+        seed_prices(interaction.guild_id, force=True)
         await interaction.response.edit_message(content=f"{CHECK} Prices are back to the defaults.", view=None)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
@@ -2618,93 +2555,38 @@ async def price_reset(interaction: discord.Interaction):
     )
 
 
-@bot.tree.command(name="price", description="Show the price in $ and Robux for an item, upload option, and add-ons")
+@bot.tree.command(name="price", description="Show the price in $ and Robux for up to 3 items")
 @app_commands.describe(
-    item="Necklace or other ugc item (optional)",
+    item="Necklace or other ugc item",
     item2="A second, different item (optional)",
     item3="A third, different item (optional)",
-    custom_charms="Add custom charms? (optional)",
-    text_designs="Add text designs? (optional)",
-    upload="Upload option (optional)",
-    fastpass="Fastpass (optional)",
-    quantity="How many of the first item? (two name necklaces are regular price + a body change each extra)",
-    body_change="Body change (same design, different model)?",
-    extra_copy="How many extra copies?",
+    quantity="How many of the first item?",
     discount="Apply 10% discount?",
 )
-@app_commands.choices(
-    custom_charms=[app_commands.Choice(name="yes", value="yes"), app_commands.Choice(name="no", value="no")],
-    text_designs=[app_commands.Choice(name="yes", value="yes"), app_commands.Choice(name="no", value="no")],
-    body_change=[app_commands.Choice(name="yes", value="yes"), app_commands.Choice(name="no", value="no")],
-    discount=[app_commands.Choice(name="yes", value="yes"), app_commands.Choice(name="no", value="no")],
-)
-@app_commands.autocomplete(item=item_autocomplete, item2=item_autocomplete, item3=item_autocomplete, upload=upload_autocomplete, fastpass=fastpass_autocomplete)
+@app_commands.choices(discount=[app_commands.Choice(name="yes", value="yes"), app_commands.Choice(name="no", value="no")])
+@app_commands.autocomplete(item=item_autocomplete, item2=item_autocomplete, item3=item_autocomplete)
 async def price_command(
     interaction: discord.Interaction,
-    item: str | None = None,
+    item: str,
     item2: str | None = None,
     item3: str | None = None,
-    custom_charms: str = "no",
-    text_designs: str = "no",
-    upload: str | None = None,
-    fastpass: str | None = None,
     quantity: app_commands.Range[int, 1, 20] = 1,
-    body_change: str = "no",
-    extra_copy: app_commands.Range[int, 0, 50] = 0,
     discount: str = "no",
 ):
     guild = guild_only(interaction)
 
     # look everything up first so a typo or a removed item gets a clear message
-    picked = {}
-    for opt, category, key in (("item", "item", item), ("item2", "item", item2), ("item3", "item", item3), ("upload", "upload", upload), ("fastpass", "fastpass", fastpass)):
-        if key:
-            row = get_price_row(guild.id, category, key)
-            if not row:
-                await interaction.response.send_message(f"I don't recognize `{key}` for **{opt}** - pick it from the list that pops up.", ephemeral=True)
-                return
-            picked[opt] = row
-    addons = {r["key"]: r for r in get_price_rows(guild.id, "addon")}
-
-    # a two name necklace stays regular price, each extra one is just a body change
-    is_two_name = item == TWO_NAME_KEY
-    first_mult = 1 if is_two_name else quantity
-    body_changes = 1 if body_change == "yes" else 0
-    if is_two_name:
-        body_changes += quantity - 1
-
-    # charms / text designs / upload scale with the total number of items ordered
-    extra_items = [picked[o] for o in ("item2", "item3") if o in picked]
-    total_items = (first_mult if "item" in picked else 0) + len(extra_items)
-    mult = max(total_items, 1)
-    tag = f" x{mult}" if mult > 1 else ""
-
     rows = []
-    if "item" in picked:
-        r = picked["item"]
-        label = r["label"] + (f" x{first_mult}" if first_mult > 1 else "")
-        rows.append((label, r["usd"] * first_mult, r["robux"] * first_mult))
-    for r in extra_items:
-        rows.append((r["label"], r["usd"], r["robux"]))
-    for opt_val, key in ((custom_charms, "custom_charms"), (text_designs, "text_designs")):
-        if opt_val == "yes" and key in addons:
-            a = addons[key]
-            rows.append((a["label"] + tag, a["usd"] * mult, a["robux"] * mult))
-    if "upload" in picked:
-        r = picked["upload"]
-        rows.append((r["label"] + tag, r["usd"] * mult, r["robux"] * mult))
-    if "fastpass" in picked:
-        r = picked["fastpass"]
-        rows.append((r["label"], r["usd"], r["robux"]))
-    for count, key in ((body_changes, "body_change"), (extra_copy, "extra_copy")):
-        if count > 0 and key in addons:
-            a = addons[key]
-            label = a["label"] if count == 1 else f"{a['label']} x{count}"
-            rows.append((label, a["usd"] * count, a["robux"] * count))
-
-    if not rows:
-        await interaction.response.send_message("Pick at least an item, an upload option, or an add-on.", ephemeral=True)
-        return
+    for opt, key in (("item", item), ("item2", item2), ("item3", item3)):
+        if not key:
+            continue
+        r = get_price_row(guild.id, key)
+        if not r:
+            await interaction.response.send_message(f"I don't recognize `{key}` for **{opt}** - pick it from the list that pops up.", ephemeral=True)
+            return
+        mult = quantity if opt == "item" else 1
+        label = r["label"] + (f" x{mult}" if mult > 1 else "")
+        rows.append((label, r["usd"] * mult, r["robux"] * mult))
 
     pset = get_settings(guild.id)
     lines = [price_line(pset, r[0], r[2], r[1]) for r in rows]
