@@ -61,6 +61,7 @@ SETTINGS_COLUMNS = [
     "pay_rbx_text", "pay_rbx_label", "pay_rbx_emoji",
     "pay_ca_text", "pay_ca_label", "pay_ca_emoji",
     "pay_pp_text", "pay_pp_label", "pay_pp_emoji",
+    "price_defaults_version",
 ]
 
 IMAGE_RESPONDER_COLUMNS = [
@@ -2303,12 +2304,17 @@ ROBUX_EMOJI = "<:001DNSggcwutierbx:1574519900100366427>"
 # category -> [(key, label, usd, robux)]
 DEFAULT_PRICES = {
     "item": [
-        ("simple_necklace", "simple necklace", 2, 250),
+        # necklaces
+        ("simple_necklace", "simple necklace", 2, 300),
+        ("one_name_necklace", "one name necklace", 7, 800),
+        ("two_name_necklace", "two name necklace", 13, 1400),
         ("locket", "locket", 5, 600),
-        ("one_name_regular", "one name regular", 5, 550),
-        ("one_name_beaded", "one name beaded", 6, 650),
-        ("two_name_necklace", "two name necklace", 7, 750),
-        ("chain", "chain", 9, 1000),
+        ("cuban_chain", "cuban chain", 9, 1000),
+        # other ugc
+        ("sticky_note_cape", "sticky note / cape", 3, 400),
+        ("hairclip_headsign_bows", "hairclip / headsign / bows", 5, 600),
+        ("tiara", "tiara", 7, 800),
+        ("backpack", "backpack", 10, 1100),
     ],
     "upload": [
         ("self_upload", "self upload", 0, 0),
@@ -2356,18 +2362,38 @@ def init_price_table() -> None:
     conn.close()
 
 
-def seed_prices(guild_id: int) -> None:
-    if db_one("SELECT 1 FROM price_items WHERE guild_id = ? LIMIT 1", (guild_id,)):
-        return
-    conn = get_db()
-    for category, rows in DEFAULT_PRICES.items():
-        for pos, (key, label, usd, robux) in enumerate(rows):
+# bump this whenever DEFAULT_PRICES["item"] changes - servers on an older version get their
+# item list swapped for the new defaults once (uploads, fastpasses and add-ons are left alone)
+PRICE_DEFAULTS_VERSION = "2"
+
+
+def _insert_default_prices(conn, guild_id: int, categories) -> None:
+    for category in categories:
+        for pos, (key, label, usd, robux) in enumerate(DEFAULT_PRICES[category]):
             conn.execute(
                 "INSERT OR IGNORE INTO price_items (guild_id, category, key, label, usd, robux, position) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (guild_id, category, key, label, usd, robux, pos),
             )
-    conn.commit()
-    conn.close()
+
+
+def seed_prices(guild_id: int) -> None:
+    has_rows = db_one("SELECT 1 FROM price_items WHERE guild_id = ? LIMIT 1", (guild_id,))
+    if has_rows:
+        settings = get_settings(guild_id)
+        if settings and settings["price_defaults_version"] == PRICE_DEFAULTS_VERSION:
+            return
+        # older defaults - replace just the item list with the new one
+        conn = get_db()
+        conn.execute("DELETE FROM price_items WHERE guild_id = ? AND category = 'item'", (guild_id,))
+        _insert_default_prices(conn, guild_id, ["item"])
+        conn.commit()
+        conn.close()
+    else:
+        conn = get_db()
+        _insert_default_prices(conn, guild_id, DEFAULT_PRICES.keys())
+        conn.commit()
+        conn.close()
+    upsert_settings(guild_id, price_defaults_version=PRICE_DEFAULTS_VERSION)
 
 
 def get_price_rows(guild_id: int, category: str) -> list:
@@ -2594,7 +2620,7 @@ async def price_reset(interaction: discord.Interaction):
 
 @bot.tree.command(name="price", description="Show the price in $ and Robux for an item, upload option, and add-ons")
 @app_commands.describe(
-    item="Necklace / main item (optional)",
+    item="Necklace or other ugc item (optional)",
     item2="A second, different item (optional)",
     item3="A third, different item (optional)",
     custom_charms="Add custom charms? (optional)",
